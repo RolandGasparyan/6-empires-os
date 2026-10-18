@@ -2,6 +2,25 @@
 
 Chronological record of audits, repairs and deployments. Newest entry first.
 
+## 2026-10-18 (later) — Minimal verified infra stack: MLflow + DuckDB + Hypothesis
+
+**Reused:** freqtrade (Gate spot/futures listed by `list-exchanges`, no second executor), ccxt 4.5.88.
+**Added:** MLflow 3.17.1 (local sqlite, no server), DuckDB 1.5.6 + Parquet, Hypothesis 6.170.1
+(strategy-lab-mac). **Deferred with reasons:** Prometheus (no scrape target; JSON health report instead),
+Optuna (70 runs / 104 rows is too little), Great Expectations (existing checks cover the need),
+TimesFM comparison (no local checkpoint/snapshot).
+
+**Evidence:** canonical export 282 rows / 70 runs with `self_check: OK`; DuckDB reconciliation OK
+(runs, agent rows, invalid rows, positive & negative winners all match the arena summary); MLflow 70 runs,
+second run logged 0 / skipped 70 (idempotent); `scripts/health.js` ok with `self_check: []`;
+strategy-lab-mac `pytest` 89 passed (10 new property tests); arena test suites 7/7 and 10/10.
+
+**Commits:** `oracle-arena@75bda0a` (export, analytics, health, docs/INFRA-2026-10-18.md, .gitignore) →
+pushed to `macbook`; `strategy-lab-mac@8622751` (property tests, cadence/staleness checks) → pushed to `main`.
+
+**Live impact:** none. No live config touched, no orders, no MLflow server started, no public endpoint added.
+
+
 ## 2026-10-18 — Result-integrity repair + Gate spot pilot readiness
 
 **Scope:** `RolandGasparyan/oracle-arena`, branch `macbook` (HEAD `f82a126` at start), local working copy
