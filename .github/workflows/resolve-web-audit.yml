@@ -22,7 +22,7 @@ jobs:
           node-version: '20'
       - name: Resolve compatible dependency updates
         run: |
-          npm pkg set 'devDependencies.postcss=8.5.34' 'overrides.postcss=8.5.34' 'devDependencies.vitest=4.1.12'
+          npm pkg set 'devDependencies.postcss=8.5.34' 'overrides.postcss=8.5.34' 'devDependencies.vitest=4.1.12' 'overrides.brace-expansion@1=^1.1.21'
           npm install --package-lock-only --ignore-scripts --no-audit --fund=false
           npm audit fix --package-lock-only --ignore-scripts --fund=false || {
             result=$?
@@ -32,6 +32,12 @@ jobs:
         run: |
           npm audit --json > audit.json || test "$?" -eq 1
           node -e "const r=require('./audit.json'); if (!r.metadata) process.exit(1); console.log(r.metadata.vulnerabilities)"
+      - name: Record candidate checksums and compressed dependency files for review
+        run: |
+          sha256sum package.json package-lock.json
+          echo 'BEGIN_DEPENDENCY_FILES'
+          tar -czf - package.json package-lock.json | base64 -w 76
+          echo 'END_DEPENDENCY_FILES'
       - uses: actions/upload-artifact@v4
         with:
           name: web-dependency-candidate
