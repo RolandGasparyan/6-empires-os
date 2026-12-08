@@ -1,0 +1,42 @@
+name: Resolve web dependency audit
+on:
+  pull_request:
+    paths:
+      - .github/workflows/resolve-web-audit.yml
+permissions:
+  contents: read
+jobs:
+  resolve:
+    if: github.head_ref == 'audit/pyjwt-patch-20261208' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Resolve compatible dependency updates
+        run: |
+          npm pkg set 'devDependencies.postcss=8.5.34' 'overrides.postcss=8.5.34' 'devDependencies.vitest=4.1.12'
+          npm install --package-lock-only --ignore-scripts --no-audit --fund=false
+          npm audit fix --package-lock-only --ignore-scripts --fund=false || {
+            result=$?
+            test "$result" -eq 1
+          }
+      - name: Save candidate and audit results
+        run: |
+          npm audit --json > audit.json || test "$?" -eq 1
+          node -e "const r=require('./audit.json'); if (!r.metadata) process.exit(1); console.log(r.metadata.vulnerabilities)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dependency-candidate
+          path: |
+            apps/web/package.json
+            apps/web/package-lock.json
+            apps/web/audit.json
+          retention-days: 1
