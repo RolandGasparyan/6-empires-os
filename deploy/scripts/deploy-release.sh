@@ -96,66 +96,17 @@ set -a
 source "$ENV_FILE"
 set +a
 
-# Stop existing containers to free ports
-"${COMPOSE[@]}" down --remove-orphans --volumes=false 2>/dev/null || true
-echo "[deploy] stopped compose containers"
-
-# Force remove any lingering containers from previous deploys
-# (docker compose down can miss containers from different project names)
-OLD_CONTAINERS=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^config-' || true)
-if [ -n "$OLD_CONTAINERS" ]; then
-  echo "[deploy] removing old containers: $OLD_CONTAINERS"
-  echo "$OLD_CONTAINERS" | xargs -r docker rm -f 2>/dev/null || true
-fi
-
-# Free ports 80/443 from any process (Docker containers or host-level)
-echo "[deploy] freeing ports 80/443..."
-
-# 1. Stop all Docker containers that might use these ports
-docker stop $(docker ps -q) 2>/dev/null || true
-sleep 2
-
-# 2. Kill host processes on port 80/443 using fuser
-fuser -k 80/tcp 2>/dev/null || true
-fuser -k 443/tcp 2>/dev/null || true
-sleep 2
-
-# 3. Kill host processes using lsof
-for PORT in 80 443; do
-  PIDS=$(lsof -t -i :${PORT} 2>/dev/null || true)
-  if [ -n "$PIDS" ]; then
-    echo "[deploy] killing PIDs on port $PORT: $PIDS"
-    echo "$PIDS" | xargs -r kill -9 2>/dev/null || true
-  fi
-done
-sleep 1
-
-# 4. Also try ss as fallback
-for PORT in 80 443; do
-  PID=$(ss -tlnp 2>/dev/null | grep ":${PORT} " | grep -oP 'pid=\K[0-9]+' | head -1 || true)
-  if [ -n "$PID" ]; then
-    echo "[deploy] ss: killing PID $PID on port $PORT"
-    kill -9 "$PID" 2>/dev/null || true
-  fi
-done
-
-echo "[deploy] port cleanup complete"
-
 "${COMPOSE[@]}" config --quiet
 "${COMPOSE[@]}" build --pull api web
 
-# ── TLS certificate bootstrap ───────────────────────────────────────────────
-# nginx refuses to start if any referenced certificate file is missing, which
-# crash-loops the whole stack. Before bringing anything up (port 80 is free at
-# this point — old containers are down and the new nginx isn't started yet),
-# make sure the certbot volume holds a cert for every domain. On a fresh/empty
-# volume this issues them automatically instead of leaving the site down.
+# Use the running project proxy for ACME challenges when available.
+# A first installation can bind port 80 only if it is already free.
 CERTBOT_CONF_VOLUME="${CERTBOT_CONF_VOLUME:-config_certbotconf}"
 CERTBOT_WWW_VOLUME="${CERTBOT_WWW_VOLUME:-config_certbotwww}"
 CERTBOT_CONF_DIR="${CERTBOT_CONF_DIR:-/var/lib/docker/volumes/${CERTBOT_CONF_VOLUME}/_data}"
 CERTBOT_EMAIL="${CERTBOT_EMAIL:-${FOUNDER_EMAIL:-admin@6-empires.com}}"
 
-cert_present() { [[ -f "${CERTBOT_CONF_DIR}/live/$1/fullchain.pem" ]]; }
+cert_present() { [[ -s "${CERTBOT_CONF_DIR}/live/$1/fullchain.pem" && -s "${CERTBOT_CONF_DIR}/live/$1/privkey.pem" ]]; }
 
 ensure_cert() {  # $1 = lineage/primary domain, remaining args = extra SANs
   local primary="$1"; shift
@@ -163,22 +114,28 @@ ensure_cert() {  # $1 = lineage/primary domain, remaining args = extra SANs
     echo "[deploy] TLS cert present for $primary"
     return 0
   fi
-  echo "[deploy] no TLS cert for $primary — issuing via certbot standalone…"
-  local args=(-d "$primary") d
-  for d in "$@"; do args+=(-d "$d"); done
-  if docker run --rm -p 80:80 \
-       -v "${CERTBOT_CONF_VOLUME}:/etc/letsencrypt" \
-       -v "${CERTBOT_WWW_VOLUME}:/var/www/certbot" \
-       certbot/certbot certonly --standalone "${args[@]}" \
-       --email "$CERTBOT_EMAIL" --agree-tos --no-eff-email --non-interactive; then
-    echo "[deploy] issued TLS cert for $primary"
+  local args=(-d "$primary") domain nginx_id
+  local docker_args=(run --rm) challenge=(--standalone)
+  for domain in "$@"; do args+=(-d "$domain"); done
+  nginx_id="$("${COMPOSE[@]}" ps --status running -q nginx)" || return 1
+  if [[ -n "$nginx_id" ]]; then
+    challenge=(--webroot -w /var/www/certbot)
   else
-    echo "[deploy] WARNING: certbot could not issue $primary (check DNS + that port 80 is free) — continuing"
+    docker_args+=(-p 80:80)
   fi
+  docker "${docker_args[@]}" \
+    -v "${CERTBOT_CONF_VOLUME}:/etc/letsencrypt" \
+    -v "${CERTBOT_WWW_VOLUME}:/var/www/certbot" \
+    certbot/certbot certonly "${challenge[@]}" "${args[@]}" \
+    --email "$CERTBOT_EMAIL" --agree-tos --no-eff-email --non-interactive || return 1
+  cert_present "$primary"
 }
 
 echo "[deploy] ensuring TLS certificates…"
-ensure_cert 6-empires.com www.6-empires.com api.6-empires.com
+if ! ensure_cert 6-empires.com www.6-empires.com api.6-empires.com; then
+  echo "[deploy] required TLS certificate is unavailable; release stopped" >&2
+  exit 1
+fi
 
 # Optional booking reverse proxy: materialise its vhost into the always-loaded
 # conf.d ONLY when a cert exists, so a missing booking cert can never crash the
@@ -187,8 +144,7 @@ ensure_cert 6-empires.com www.6-empires.com api.6-empires.com
 BOOKING_SRC="deploy/nginx/optional/40-booking.conf"
 BOOKING_DST="deploy/nginx/conf.d/40-booking.conf"
 if [[ -f "$BOOKING_SRC" ]]; then
-  ensure_cert booking.6-empires.com
-  if cert_present booking.6-empires.com; then
+  if ensure_cert booking.6-empires.com; then
     cp "$BOOKING_SRC" "$BOOKING_DST"
     echo "[deploy] booking vhost enabled (cert present)"
   else
@@ -199,7 +155,10 @@ fi
 
 "${COMPOSE[@]}" up -d --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" postgres redis
 "${COMPOSE[@]}" run --rm --no-deps api alembic upgrade head
-"${COMPOSE[@]}" up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS"
+"${COMPOSE[@]}" up -d --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS"
+
+"${COMPOSE[@]}" exec -T nginx nginx -t
+"${COMPOSE[@]}" exec -T nginx nginx -s reload
 
 # Wait for nginx to stabilize
 echo "[deploy] waiting 15s for nginx to stabilize..."
@@ -208,7 +167,7 @@ sleep 15
 # Show container status
 "${COMPOSE[@]}" ps
 
-# Health check - try HTTPS first, then HTTP, then internal
+# The externally served API must report readiness.
 echo "[deploy] running health check..."
 health_ok=false
 
@@ -225,22 +184,9 @@ for attempt in $(seq 1 6); do
   sleep 10
 done
 
-# Try HTTP (internal via docker)
-if [ "$health_ok" = "false" ]; then
-  echo "[deploy] HTTPS failed, trying internal health check..."
-  if health_body="$(docker exec config-api-1 curl -sf http://localhost:8000/ready 2>/dev/null)"; then
-    if echo "$health_body" | python3 -c 'import json, sys; payload=json.load(sys.stdin); assert payload.get("status") == "ready", payload' 2>/dev/null; then
-      health_ok=true
-      echo "[deploy] health check passed (internal)"
-    fi
-  fi
-fi
-
-if [ "$health_ok" = "false" ]; then
-  echo "[deploy] WARNING: health check failed, but containers are running"
-  echo "[deploy] nginx SSL may need manual setup (check certbot)"
+if [[ "$health_ok" != true ]]; then
+  echo "[deploy] external readiness check failed for $EXPECTED_SHA" >&2
   "${COMPOSE[@]}" ps
-  echo "[deploy] deployed $EXPECTED_SHA (health check pending)"
-else
-  echo "[deploy] verified $EXPECTED_SHA"
+  exit 1
 fi
+echo "[deploy] verified $EXPECTED_SHA"
